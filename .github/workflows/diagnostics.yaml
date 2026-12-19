@@ -1,0 +1,11 @@
+name: Diagnostic build
+on:
+  push:
+    branches: [diagnostics]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-project.yaml
+    secrets: inherit
