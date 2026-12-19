@@ -1081,12 +1081,38 @@ static bool scrcpy_init_decoder(struct scrcpy_session *session, enum AVCodecID c
 	return true;
 }
 
+struct video_diag {
+	uint64_t start, packets, decoded, submitted, config, retry, rejected;
+	uint64_t pts_first, pts_last, pts_count, pts_nonincreasing, pts_gaps;
+	uint64_t arrival_last, arrival_max;
+};
+
+static void video_diag_report(struct video_diag *d, bool final)
+{
+	if (!d->start) return;
+	uint64_t now = os_gettime_ns();
+	double seconds = (double)(now - d->start) / 1e9;
+	if (seconds <= 0 || (!final && seconds < 5.0)) return;
+	double pts_fps = d->pts_count > 1 && d->pts_last > d->pts_first
+		? (double)(d->pts_count - 1) * 1e6 / (double)(d->pts_last - d->pts_first) : 0.0;
+	obs_log(LOG_INFO, "DIAG 3.0.1: window=%.3fs packets=%llu (%.2f fps) decoded=%llu (%.2f fps) submitted=%llu (%.2f fps) config=%llu retries=%llu rejected=%llu pts_fps=%.2f pts_nonincreasing=%llu pts_gaps_gt_12ms=%llu max_packet_interval_ms=%.2f%s",
+		seconds, (unsigned long long)d->packets, d->packets / seconds,
+		(unsigned long long)d->decoded, d->decoded / seconds,
+		(unsigned long long)d->submitted, d->submitted / seconds,
+		(unsigned long long)d->config, (unsigned long long)d->retry,
+		(unsigned long long)d->rejected, pts_fps,
+		(unsigned long long)d->pts_nonincreasing, (unsigned long long)d->pts_gaps,
+		(double)d->arrival_max / 1e6, final ? " final" : "");
+	memset(d, 0, sizeof(*d));
+	d->start = now;
+}
+
 /*
  * Drain the decoder after send_packet and forward every decoded frame to OBS.
  * Returns false on a hard decoder error (the caller should fail the stream).
  */
 static bool scrcpy_output_decoded_frames(struct scrcpy_session *session, AVCodecContext *decoder_context,
-					 AVFrame *frame, AVFrame *sw_frame, bool *warned_format)
+					 AVFrame *frame, AVFrame *sw_frame, bool *warned_format, struct video_diag *diag)
 {
 	for (;;) {
 		int recv_ret = avcodec_receive_frame(decoder_context, frame);
@@ -1097,6 +1123,8 @@ static bool scrcpy_output_decoded_frames(struct scrcpy_session *session, AVCodec
 			av_frame_unref(frame);
 			return false;
 		}
+
+		diag->decoded++;
 
 		/* OPT #4: Reuse pre-allocated sw_frame instead of alloc/free per HW frame.
 		 * av_frame_unref() releases internal pixel buffers each iteration
@@ -1149,6 +1177,7 @@ static bool scrcpy_output_decoded_frames(struct scrcpy_session *session, AVCodec
 							       obs_frame.color_matrix, obs_frame.color_range_min,
 							       obs_frame.color_range_max);
 			session->on_frame(session->on_frame_opaque, &obs_frame);
+			diag->submitted++;
 		} else if (!*warned_format && session->on_frame) {
 			obs_log(LOG_WARNING,
 				"decoder output format %d is not AV_PIX_FMT_YUV420P or NV12; frame dropped without swscale",
@@ -1171,6 +1200,7 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 	/* OPT #4: Pre-allocate sw_frame once to avoid heap alloc/free per HW decoded frame */
 	AVFrame *sw_frame = av_frame_alloc();
 	bool warned_format = false;
+	struct video_diag diag = {0};
 	uint8_t *codec_config = NULL;
 	size_t codec_config_size = 0;
 
@@ -1204,7 +1234,9 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 	 * packet it receives.
 	 */
 
+	diag.start = os_gettime_ns();
 	while (!scrcpy_should_stop(session)) {
+		video_diag_report(&diag, false);
 		uint32_t payload_size;
 		bool is_session_packet;
 
@@ -1258,6 +1290,7 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 		 * a complete access unit (SPS + PPS + IDR slice).
 		 */
 		if ((header[0] & 0x40U) != 0) {
+			diag.config++;
 			av_free(codec_config);
 			codec_config = av_malloc(payload_size);
 			if (!codec_config) {
@@ -1269,6 +1302,19 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 			packet->flags = 0;
 			continue;
 		}
+
+		uint64_t pts = header[0] & 0x1fU;
+		for (unsigned i = 1; i < 8; ++i) pts = (pts << 8) | header[i];
+		uint64_t arrival = os_gettime_ns();
+		if (!diag.pts_count) diag.pts_first = pts;
+		else if (pts <= diag.pts_last) diag.pts_nonincreasing++;
+		else if (pts - diag.pts_last > 12000) diag.pts_gaps++;
+		if (diag.arrival_last && arrival - diag.arrival_last > diag.arrival_max)
+			diag.arrival_max = arrival - diag.arrival_last;
+		diag.pts_last = pts;
+		diag.pts_count++;
+		diag.arrival_last = arrival;
+		diag.packets++;
 
 		/*
 		 * OPT #8: If we have stored codec config and this is a keyframe,
@@ -1317,13 +1363,14 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 
 		int send_ret = avcodec_send_packet(decoder_context, packet);
 		if (send_ret == AVERROR(EAGAIN)) {
+			diag.retry++;
 			/*
 			 * Output buffer full: drain decoded frames, then retry the
 			 * same packet instead of silently dropping it.
 			 */
 			packet->data = NULL;
 			packet->size = 0;
-			if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format))
+			if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format, &diag))
 				goto fail;
 			packet->data = read_buf;
 			packet->size = (int)payload_size;
@@ -1334,15 +1381,17 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 		packet->data = NULL;
 		packet->size = 0;
 		packet->flags = 0;
+		if (send_ret < 0) diag.rejected++;
 		if (send_ret < 0 && send_ret != AVERROR(EAGAIN)) {
 			obs_log(LOG_ERROR, "scrcpy decode loop: avcodec_send_packet failed (%d)", send_ret);
 			break;
 		}
 
-		if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format))
+		if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format, &diag))
 			goto fail;
 	}
 
+	video_diag_report(&diag, true);
 	obs_log(LOG_DEBUG, "scrcpy decode loop exiting (stop_requested=%d)", scrcpy_should_stop(session));
 	av_free(codec_config);
 	av_free(read_buf);
@@ -1354,6 +1403,7 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 	return true;
 
 fail:
+	video_diag_report(&diag, true);
 	av_free(codec_config);
 	av_free(read_buf);
 	av_frame_unref(frame);
