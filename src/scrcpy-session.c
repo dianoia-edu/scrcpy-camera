@@ -1081,6 +1081,40 @@ static bool scrcpy_init_decoder(struct scrcpy_session *session, enum AVCodecID c
 	return true;
 }
 
+/* Persistent per-stream clock, independent of the diagnostic window. */
+struct video_clock {
+	bool initialized;
+	int64_t base_pts, last_pts;
+	uint64_t base_ns, last_ns;
+};
+
+static uint64_t video_timestamp(struct video_clock *c, int64_t pts)
+{
+	uint64_t now = os_gettime_ns();
+	if (pts == AV_NOPTS_VALUE) {
+		obs_log(LOG_WARNING, "DIAG 3.0.2: missing decoded PTS");
+		return now > c->last_ns ? now : c->last_ns + 1;
+	}
+	if (!c->initialized || pts <= c->last_pts || pts - c->last_pts > 2000000) {
+		c->initialized = true;
+		c->base_pts = pts;
+		c->base_ns = now > c->last_ns ? now : c->last_ns + 1;
+		obs_log(LOG_INFO, "DIAG 3.0.2: camera PTS clock anchored");
+	}
+	uint64_t mapped = c->base_ns + (uint64_t)(pts - c->base_pts) * 1000ULL;
+	/* Re-anchor after a large clock discontinuity, not ordinary USB jitter. */
+	if ((mapped > now && mapped - now > 500000000ULL) ||
+	    (now > mapped && now - mapped > 500000000ULL)) {
+		c->base_pts = pts;
+		c->base_ns = now > c->last_ns ? now : c->last_ns + 1;
+		mapped = c->base_ns;
+		obs_log(LOG_WARNING, "DIAG 3.0.2: camera PTS clock re-anchored");
+	}
+	c->last_pts = pts;
+	c->last_ns = mapped;
+	return mapped;
+}
+
 struct video_diag {
 	uint64_t start, packets, decoded, submitted, config, retry, rejected;
 	uint64_t pts_first, pts_last, pts_count, pts_nonincreasing, pts_gaps;
@@ -1095,7 +1129,7 @@ static void video_diag_report(struct video_diag *d, bool final)
 	if (seconds <= 0 || (!final && seconds < 5.0)) return;
 	double pts_fps = d->pts_count > 1 && d->pts_last > d->pts_first
 		? (double)(d->pts_count - 1) * 1e6 / (double)(d->pts_last - d->pts_first) : 0.0;
-	obs_log(LOG_INFO, "DIAG 3.0.1: window=%.3fs packets=%llu (%.2f fps) decoded=%llu (%.2f fps) submitted=%llu (%.2f fps) config=%llu retries=%llu rejected=%llu pts_fps=%.2f pts_nonincreasing=%llu pts_gaps_gt_12ms=%llu max_packet_interval_ms=%.2f%s",
+	obs_log(LOG_INFO, "DIAG 3.0.2: window=%.3fs packets=%llu (%.2f fps) decoded=%llu (%.2f fps) submitted=%llu (%.2f fps) config=%llu retries=%llu rejected=%llu pts_fps=%.2f pts_nonincreasing=%llu pts_gaps_gt_12ms=%llu max_packet_interval_ms=%.2f%s",
 		seconds, (unsigned long long)d->packets, d->packets / seconds,
 		(unsigned long long)d->decoded, d->decoded / seconds,
 		(unsigned long long)d->submitted, d->submitted / seconds,
@@ -1112,7 +1146,7 @@ static void video_diag_report(struct video_diag *d, bool final)
  * Returns false on a hard decoder error (the caller should fail the stream).
  */
 static bool scrcpy_output_decoded_frames(struct scrcpy_session *session, AVCodecContext *decoder_context,
-					 AVFrame *frame, AVFrame *sw_frame, bool *warned_format, struct video_diag *diag)
+					 AVFrame *frame, AVFrame *sw_frame, bool *warned_format, struct video_diag *diag, struct video_clock *clock)
 {
 	for (;;) {
 		int recv_ret = avcodec_receive_frame(decoder_context, frame);
@@ -1168,7 +1202,7 @@ static bool scrcpy_output_decoded_frames(struct scrcpy_session *session, AVCodec
 
 			obs_frame.width = output_frame->width;
 			obs_frame.height = output_frame->height;
-			obs_frame.timestamp = os_gettime_ns();
+			obs_frame.timestamp = video_timestamp(clock, frame->pts != AV_NOPTS_VALUE ? frame->pts : frame->best_effort_timestamp);
 
 			/* YUVJ420P is full-range (JPEG); YUV420P/NV12 are partial-range */
 			enum video_range_type color_range =
@@ -1201,6 +1235,8 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 	AVFrame *sw_frame = av_frame_alloc();
 	bool warned_format = false;
 	struct video_diag diag = {0};
+	struct video_clock clock = {0};
+	decoder_context->pkt_timebase = (AVRational){1, 1000000};
 	uint8_t *codec_config = NULL;
 	size_t codec_config_size = 0;
 
@@ -1255,8 +1291,8 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 
 		/*
 		 * Under the 3 flag bits of the first header u64 sits the 61-bit device
-		 * capture PTS in microseconds. OBS timestamps frames on arrival instead
-		 * (see scrcpy_output_decoded_frames), so the PTS is not read.
+		 * capture PTS in microseconds. Preserve it through FFmpeg and map it
+		 * onto the local OBS monotonic clock.
 		 */
 
 		payload_size = scrcpy_read_be32(header + 8);
@@ -1360,6 +1396,8 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 		memset(read_buf + payload_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 		packet->data = read_buf;
 		packet->size = (int)payload_size;
+		packet->pts = (int64_t)pts;
+		packet->dts = AV_NOPTS_VALUE;
 
 		int send_ret = avcodec_send_packet(decoder_context, packet);
 		if (send_ret == AVERROR(EAGAIN)) {
@@ -1370,7 +1408,7 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 			 */
 			packet->data = NULL;
 			packet->size = 0;
-			if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format, &diag))
+			if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format, &diag, &clock))
 				goto fail;
 			packet->data = read_buf;
 			packet->size = (int)payload_size;
@@ -1387,7 +1425,7 @@ static bool scrcpy_decode_loop(struct scrcpy_session *session, AVCodecContext *d
 			break;
 		}
 
-		if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format, &diag))
+		if (!scrcpy_output_decoded_frames(session, decoder_context, frame, sw_frame, &warned_format, &diag, &clock))
 			goto fail;
 	}
 
